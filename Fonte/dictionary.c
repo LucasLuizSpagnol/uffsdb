@@ -834,7 +834,7 @@ column *insereValor(table *tab, column *c, char *nomeCampo, char *valorCampo)
 
     // cd /home/uffs/uffsdb/Fonte && make clean && make 2>&1
     // adicionamos isso:
-    int nTam;
+    int nTam = 0; // inicializado: antes ficava com lixo para tipos sem tratamento abaixo (D e T)
     if (tipo == 'S')
     {
         // printf("é string");
@@ -880,7 +880,9 @@ column *insereValor(table *tab, column *c, char *nomeCampo, char *valorCampo)
 
     n = strlen(valorCampo);
 
-    if (tipo == 'C')
+    // Para tipos que não são string (C, D, T...), o valor chega como texto e
+    // precisa de espaço para o texto inteiro (ex.: date '2024-01-01' = 10 caracteres).
+    if (tipo != 'S' && nTam < n)
     {
         nTam = n;
     }
@@ -1050,6 +1052,8 @@ void printTable(char *tbl)
                 printf(" %-10s   |", " char");
             else if (tab3[l].tipo == 'D')
                 printf(" %-10s   |", " double");
+            else if (tab3[l].tipo == 'T')
+                printf(" %-10s   |", " date");
 
             printf(" %-10s ", (tab3[l].chave == PK || tab3[l].chave == FK) ? "not null" : "null");
 

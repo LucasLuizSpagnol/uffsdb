@@ -9,6 +9,7 @@
 #include "types.h"
 #include "buffer.h"
 #include "dictionary.h"
+#include "tipoData.h"
 
 int cabecalho(tp_table *s, int num_reg)
 {
@@ -99,6 +100,19 @@ int drawline(tp_pagina *pagina, tp_table *s, struct fs_objects objeto, int p, in
             cria_campo((TAMANHO_NOME_CAMPO - (bit_pos)), 0, (char *)' ', 24);
             break;
 
+        case 'T':
+        { // DATE: 4 bytes com o inteiro AAAAMMDD
+            char textoData[TAMANHO_TEXTO_DATA];
+            while (pos_aux < *(pos_ini) + s[count].tam)
+            {
+                ci.cnum[bit_pos++] = pagina->data[pos_aux++];
+            }
+            dataParaTextoExibicao(ci.num, textoData);
+            printf("%s", textoData);
+            cria_campo((TAMANHO_NOME_CAMPO - (bit_pos)), 0, (char *)' ', 20);
+            break;
+        }
+
         case 'C':
             printf("%c", pagina->data[pos_aux]);
             if (s[count].tam < strlen(s[count].nome))
@@ -169,7 +183,7 @@ void help()
     printf("\nDROP DATABASE NOME;\t\t\t\t- Exclui um banco de dados\n");
     printf("\nCREATE TABLE NOME (\t\t\t\t- O comando CREATE TABLE define uma nova tabela com as seguintes características:\n");
     printf("\tcolumn1 type [attribute][,\t\t  1. Um tipo de dado especificado por 'type', que pode ser um dos seguintes valores:\n");
-    printf("\t...][,\t\t\t\t\t     {int, integer, double, varchar(SIZE), char}.\n");
+    printf("\t...][,\t\t\t\t\t     {int, integer, double, varchar(SIZE), char, date}.\n");
     printf("\tcolumnN type [attribute]]\t\t  2. Um ou mais atributos opcionais, representados por 'attribute', que podem incluir:\n");
     printf(");\t\t\t\t\t\t     • PRIMARY KEY: Define a coluna como chave primária (PK)\n");
     printf("\t\t\t\t\t\t     • REFERENCES NOME(COLUMN) ou FOREIGN KEY (COLUMN) REFERENCES NOME(COLUMN):\n");
@@ -190,6 +204,9 @@ void help()
     printf("\nDELETE FROM NOME;\t\t\t\t- Serve para deletar todas as tuplas da tabela desejada\n");
     printf("\nUPDATE NOME SET coluna = valor[colunaN = valorN] [WHERE condicao];\t- Atualiza valores de uma ou mais colunas na(s) tupla(s) que satisfazem a condicao.\n");
     printf("\t\t\t\t  Se o WHERE for omitido, todas as tuplas da tabela serão atualizadas.\n");
+    printf("\nTipo DATE: valores entre aspas, 'AAAA-MM-DD' ou 'DD/MM/AAAA' (INSERT, UPDATE e WHERE).\n");
+    printf("\t\t\t\t  Ex.: SELECT * FROM t WHERE nascimento >= '2000-01-01';\n");
+    printf("\nSET DATESTYLE ISO|BR;\t\t\t\t- Formato de exibição das datas: ISO = AAAA-MM-DD (padrão), BR = DD/MM/AAAA\n");
 }
 ////
 void implement()

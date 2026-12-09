@@ -15,6 +15,7 @@
 #include "dictionary.h"
 #include "Expressao.h"
 #include "bufferManager.h"
+#include "tipoData.h"
 
 
 /*
@@ -28,6 +29,25 @@ static int integerValueOutOfRange(const char *value)
     long parsed = strtol(value, &endptr, 10);
 
     return errno == ERANGE || parsed < INT32_MIN || parsed > INT32_MAX;
+}
+
+/*
+Valida um valor de INSERT destinado a uma coluna DATE e o troca pela forma canônica
+'AAAA-MM-DD' (aceita 'AAAA-MM-DD' ou 'DD/MM/AAAA'). Assim, tudo que vem depois
+(índice B+, verificação de PK/FK e gravação) recebe sempre o mesmo formato.
+Retorna 1 se a data é válida, 0 caso contrário (e imprime o erro).
+*/
+static int validaENormalizaData(char **valor, char *nomeColuna)
+{
+    char normalizada[TAMANHO_TEXTO_DATA];
+    if (!normalizaTextoData(*valor, normalizada))
+    {
+        printf("ERROR: invalid date \"%s\" for column \"%s\" (expected: 'AAAA-MM-DD' or 'DD/MM/AAAA').\n", *valor, nomeColuna);
+        return 0;
+    }
+    *valor = (char *)uffslloc(TAMANHO_TEXTO_DATA);
+    strcpy(*valor, normalizada);
+    return 1;
 }
 
 /* ----------------------------------------------------------------------------------------------
@@ -66,7 +86,7 @@ int allColumnsExists(rc_insert *s_insert, table *tabela)
 ////
 int typesCompatible(char table_type, char insert_type)
 {
-    return (table_type == 'D' && insert_type == 'I') || (table_type == 'D' && insert_type == 'D') || (table_type == 'I' && insert_type == 'I') || (table_type == 'S' && insert_type == 'S') || (table_type == 'S' && insert_type == 'C') || (table_type == 'C' && insert_type == 'C') || (table_type == 'C' && insert_type == 'S');
+    return (table_type == 'D' && insert_type == 'I') || (table_type == 'D' && insert_type == 'D') || (table_type == 'I' && insert_type == 'I') || (table_type == 'S' && insert_type == 'S') || (table_type == 'S' && insert_type == 'C') || (table_type == 'C' && insert_type == 'C') || (table_type == 'C' && insert_type == 'S') || (table_type == 'T' && insert_type == 'T') || (table_type == 'T' && insert_type == 'S'); // DATE recebe o valor como string ('AAAA-MM-DD')
 }
 ////
 // Busca o tipo do valor na inserção *s_insert do valor que irá para *columnName
@@ -162,8 +182,13 @@ char *getInsertedValue(rc_insert *s_insert, char *columnName, table *tabela)
         if (objcmp(s_insert->columnName[i], columnName) == 0)
             return s_insert->values[i];
 
-    int maxPK = getMaxPrimaryKey(tabela->nome);
     char tipo = retornaTamanhoTipoDoCampo(columnName, tabela);
+
+    // DATE não tem um valor "zero" que faça sentido: a coluna omitida fica NULL.
+    if (tipo == 'T')
+        return COLUNA_NULL;
+
+    int maxPK = getMaxPrimaryKey(tabela->nome);
     char *noValue = (char *)uffslloc(50);
 
     if (tipo == 'I')
@@ -277,6 +302,14 @@ int verificaChaveFK(char *nomeTabela, column *c, char *nomeCampo, char *valorCam
                                 return SUCCESS;
                             }
                         }
+                        else if (c->tipoCampo == 'T')
+                        { // DATE: compara o inteiro AAAAMMDD gravado com o valor informado
+                            int data;
+                            if (c->valorCampo != COLUNA_NULL && textoParaData(valorCampo, &data) && *(int *)c->valorCampo == data)
+                            {
+                                return SUCCESS;
+                            }
+                        }
                         else
                         {
                             return ERRO_CHAVE_ESTRANGEIRA;
@@ -356,6 +389,14 @@ int verificaChavePK(char *nomeTabela, column *c, char *nomeCampo, char *valorCam
                     else if (c->tipoCampo == 'C')
                     {
                         if (c->valorCampo == valorCampo)
+                        {
+                            return ERRO_CHAVE_PRIMARIA;
+                        }
+                    }
+                    else if (c->tipoCampo == 'T')
+                    { // DATE: compara o inteiro AAAAMMDD gravado com o valor informado
+                        int data;
+                        if (c->valorCampo != COLUNA_NULL && textoParaData(valorCampo, &data) && *(int *)c->valorCampo == data)
                         {
                             return ERRO_CHAVE_PRIMARIA;
                         }
@@ -666,6 +707,22 @@ int finalizaInsert(char *nome, column *c, int tamTupla)
             memcpy(bufferTuple + offsetBuffer, &valorChar, sizeof(char));
             offsetBuffer += sizeof(valorChar);
         }
+        else if (auxT[t].tipo == 'T')
+        { // Grava um dado do tipo date como inteiro AAAAMMDD (4 bytes).
+            int valorData = 0;
+            if (bufferTuple[offsetNull - 1] == 0) // só converte se a coluna não for NULL
+            {
+                if (!textoParaData(auxC->valorCampo, &valorData))
+                {
+                    printf("ERROR: column \"%s\" expect date ('AAAA-MM-DD' or 'DD/MM/AAAA').\n", auxC->nomeCampo);
+                    erro = ERRO_NO_TIPO_DATA;
+                    goto fim;
+                }
+            }
+            memcpy(bufferTuple + offsetBuffer, &valorData, sizeof(int));
+            offsetBuffer += sizeof(int);
+            DEBUG_PRINT("INSERT - Date value written in file: %d", valorData);
+        }
     }
     erro = SUCCESS;
     pagina->nrec++;
@@ -738,6 +795,10 @@ void insert(rc_insert *s_insert)
                         printf("ERROR: value too long for column \"%s\" (max: %d, received: %d).\n", esquema->nome, esquema->tam, (int)strlen(valor));
                         flag = 1;
                     }
+                    else if (esquema->tipo == 'T' && valor != NULL && valor != COLUNA_NULL && !validaENormalizaData(&valor, esquema->nome))
+                    {
+                        flag = 1;
+                    }
                     else
                     {
                         colunas = insereValor(tabela, colunas, esquema->nome, valor);
@@ -773,6 +834,12 @@ void insert(rc_insert *s_insert)
                     s_insert->type[i] = 'D';
                 }
 
+                // literal string ('AAAA-MM-DD') inserido em coluna DATE
+                if (s_insert->type[i] == 'S' && tabela->esquema[i].tipo == 'T')
+                {
+                    s_insert->type[i] = 'T';
+                }
+
                 if (s_insert->type[i] == tabela->esquema[i].tipo)
                 {
                     if (tabela->esquema[i].tipo == 'I' && s_insert->values[i] != NULL && s_insert->values[i] != COLUNA_NULL && integerValueOutOfRange(s_insert->values[i]))
@@ -783,6 +850,10 @@ void insert(rc_insert *s_insert)
                     else if (tabela->esquema[i].tipo == 'S' && s_insert->values[i] != NULL && s_insert->values[i] != COLUNA_NULL && (int)strlen(s_insert->values[i]) > tabela->esquema[i].tam)
                     {
                         printf("ERROR: value too long for column \"%s\" (max: %d, received: %d).\n", tabela->esquema[i].nome, tabela->esquema[i].tam, (int)strlen(s_insert->values[i]));
+                        flag = 1;
+                    }
+                    else if (tabela->esquema[i].tipo == 'T' && s_insert->values[i] != NULL && s_insert->values[i] != COLUNA_NULL && !validaENormalizaData(&s_insert->values[i], tabela->esquema[i].nome))
+                    {
                         flag = 1;
                     }
                     else
@@ -973,6 +1044,12 @@ void printConsulta(Lista *proj, Lista *result)
                 double *n = (double *)(ij->token);
                 printf(" %-10f ", *n);
             }
+            else if (ij->id == 'T')
+            { // DATE: formata AAAAMMDD conforme o SET DATESTYLE atual (ISO ou BR)
+                char textoData[TAMANHO_TEXTO_DATA];
+                dataParaTextoExibicao(*(int *)(ij->token), textoData);
+                printf(" %-10s ", textoData);
+            }
             if (j->prox)
                 printf("|");
         }
@@ -1003,7 +1080,7 @@ void adcResultado(Lista *resultado, tupla *tuple, int *indiceProj, int qtdColuna
             strcpy(str, c->valorCampo);
             nw->token = (void *)str;
         }
-        else if (c->tipoCampo == 'I')
+        else if (c->tipoCampo == 'I' || c->tipoCampo == 'T') // DATE também é um int (AAAAMMDD)
         {
             int *n = uffslloc(sizeof(int));
             *n = *(int *)(c->valorCampo);
@@ -1234,6 +1311,16 @@ int validaTypesUpdate(inf_query *query, tp_table *esquema, struct fs_objects obj
             }
         }
 
+        if (expectedType == 'T')
+        {
+            int data;
+            if (!textoParaData(newValue, &data))
+            {
+                printf("ERROR: invalid date \"%s\" for column \"%s\" (expected: 'AAAA-MM-DD' or 'DD/MM/AAAA').\n", newValue, columnName);
+                return 0;
+            }
+        }
+
         if (expectedType == 'C' && strlen(newValue) > 1)
         {
             printf("ERROR: column \"%s\" expects single char value.\n", columnName);
@@ -1304,6 +1391,8 @@ void op_update(Lista *toUpdateTuples, inf_query *query)
                 if (strcmp((char *)j->inf, col.nomeCampo) == 0)
                 {
                     char *newValue = (char *)valNode->inf;
+                    // a coluna recebeu um valor: desmarca o byte de NULL dela no cabeçalho da tupla
+                    pagina->data[t->offset + 1 + i] = 0;
                     // Atualiza o valor na tupla
                     if (col.tipoCampo == 'I')
                     {
@@ -1314,6 +1403,13 @@ void op_update(Lista *toUpdateTuples, inf_query *query)
                     else if (col.tipoCampo == 'D')
                     {
                         double v = atof(newValue);
+                        void *end_data = pagina->data + t->offset + 1 + offsetVal + t->ncols;
+                        memcpy(end_data, &v, tamanho);
+                    }
+                    else if (col.tipoCampo == 'T')
+                    { // DATE: já validada em validaTypesUpdate, grava como inteiro AAAAMMDD
+                        int v = 0;
+                        textoParaData(newValue, &v);
                         void *end_data = pagina->data + t->offset + 1 + offsetVal + t->ncols;
                         memcpy(end_data, &v, tamanho);
                     }
@@ -1372,6 +1468,12 @@ Lista *handleTableOperation(inf_query *query, char tipo)
     }
 
     if (!validaColsWhere(query->tok, esquema, objeto.qtdCampos))
+    {
+        return NULL;
+    }
+
+    // Valida e converte para 'AAAA-MM-DD' os literais comparados com colunas DATE no WHERE
+    if (!normalizaDatasWhere(query->tok, esquema, objeto.qtdCampos))
     {
         return NULL;
     }
@@ -1722,6 +1824,8 @@ void createTable(rc_insert *t)
             size = sizeof(double);
         else if (t->type[i] == 'C')
             size = sizeof(char);
+        else if (t->type[i] == 'T')
+            size = sizeof(int); // DATE gravada como inteiro AAAAMMDD
 
         tupleSize += size; // valor do size
         if (tupleSize > BLOCK_SIZE)

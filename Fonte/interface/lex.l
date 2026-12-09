@@ -37,6 +37,8 @@
 (?i:VARCHAR)					return VARCHAR;
 (?i:CHAR)						return CHAR;
 (?i:DOUBLE)						return DOUBLE;
+(?i:DATE)						return DATE;
+(?i:DATESTYLE)					return DATESTYLE;
 (?i:PRIMARY)					return PRIMARY;
 (?i:KEY)						return KEY;
 (?i:FOREIGN)					return FOREIGN;

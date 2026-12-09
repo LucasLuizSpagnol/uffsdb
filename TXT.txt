@@ -1,0 +1,1497 @@
+================================================================================================
+                    RELATÓRIO TÉCNICO — IMPLEMENTAÇÃO DO TIPO DATE NO UFFSDB
+================================================================================================
+
+Universidade Federal da Fronteira Sul – UFFS
+Curso: Ciência da Computação
+Componente Curricular: Banco de Dados II
+Professor: Dr. Denio Duarte
+Branch de origem: feat_26_2  (commit base 94c5091)
+Branch de trabalho: feat/tipo-date
+Versão do SGBD (banner em Fonte/uffsdb.c): uffsdb (16.2)
+
+(rascunho detalhado — será ajustado para a versão final do relatório)
+
+
+================================================================================================
+SUMÁRIO
+================================================================================================
+
+  1. Objetivo
+  2. Como o UFFSDB tratava tipos antes da alteração (contexto)
+  3. Problemas identificados e diagnóstico
+  4. Estratégia adotada (e alternativas descartadas)
+  5. Caminho completo de uma data dentro do sistema
+  6. Arquivos CRIADOS
+       6.1 Fonte/tipoData.h
+       6.2 Fonte/tipoData.c
+  7. Arquivos ALTERADOS (um por um, com antes / depois / por quê)
+       7.1  Fonte/interface/lex.l
+       7.2  Fonte/interface/yacc.y
+       7.3  Fonte/interface/parser.h
+       7.4  Fonte/interface/parser.c
+       7.5  Fonte/interface/commandHandler.c
+       7.6  Fonte/macros.h
+       7.7  Fonte/sqlcommands.c      (o maior conjunto de mudanças: 15 pontos)
+       7.8  Fonte/Expressao.h
+       7.9  Fonte/Expressao.c        (avaliador da cláusula WHERE)
+       7.10 Fonte/dictionary.c
+       7.11 Fonte/misc.c
+  8. Bugs pré-existentes encontrados e CORRIGIDOS
+  9. Bugs pré-existentes encontrados e NÃO corrigidos (fora do escopo)
+ 10. Testes realizados (com a saída real do programa)
+ 11. Limitações conhecidas
+ 12. Tabela-resumo dos arquivos
+
+
+================================================================================================
+1. OBJETIVO
+================================================================================================
+
+O enunciado pede:
+
+  "As equipes devem implementar o tipo data do UFFSDB. Deve ser alterado o parser para aceitar
+   o tipo date no create table. Também tratar o tipo date na cláusula where."
+
+Antes desta alteração, o comando abaixo simplesmente não funcionava:
+
+    uffsdb=# create table t2 (d date);
+    Column not specified correctly.
+    ERROR: syntax error.
+
+O objetivo foi fazer o tipo DATE funcionar de ponta a ponta. Criar a coluna é só o começo:
+também é preciso inserir, armazenar em disco, ler de volta, exibir, filtrar no WHERE, atualizar,
+excluir e usar a data como chave primária e estrangeira. Não adianta o parser aceitar "date" se
+o resto do sistema não souber gravar, ler e comparar esse tipo.
+
+
+================================================================================================
+2. COMO O UFFSDB TRATAVA TIPOS ANTES DA ALTERAÇÃO (CONTEXTO)
+================================================================================================
+
+2.1 O tipo de uma coluna é UM ÚNICO CARACTERE
+
+Cada coluna é gravada no arquivo de esquema (data/<banco>/fs_schema.dat) com o campo
+"tipo" de 1 byte (struct tp_table em Fonte/types.h):
+
+    typedef struct tp_table {
+        int id;
+        char nome[TAMANHO_NOME_CAMPO];
+        char tipo;                 // <-- 1 caractere identifica o tipo
+        int tam;                   // tamanho em bytes do campo dentro da tupla
+        int chave;                 // NPK / PK / FK / BT
+        ...
+    } tp_table;
+
+Tipos existentes antes do trabalho:
+
+    'I' = int / integer   -> 4 bytes
+    'S' = varchar(n)      -> n bytes
+    'D' = double          -> 8 bytes      (ATENÇÃO: a letra 'D' JÁ ERA USADA!)
+    'C' = char            -> 1 byte
+
+2.2 Não existe um "módulo de tipos"
+
+Não há um lugar central que descreva os tipos. Cada função do sistema tem sua própria cadeia
+de if/else do tipo:
+
+    if (tipo == 'I') { ... } else if (tipo == 'D') { ... } else if (tipo == 'S') { ... } ...
+
+Por isso, adicionar um tipo novo NÃO é uma alteração em um único lugar: é preciso encontrar
+TODAS as funções que fazem essa decisão e ensinar cada uma a tratar o tipo novo. A maior
+parte do trabalho foi de diagnóstico: descobrir onde estão esses pontos.
+
+2.3 Formato da tupla no disco
+
+Cada tabela é um arquivo <tabela>.dat dividido em páginas de 1024 bytes. Cada tupla é:
+
+    [1 byte "deletada?"] [1 byte "é NULL?" por coluna] [valor col1][valor col2]...
+
+Cada valor ocupa exatamente o tamanho "tam" do esquema e é gravado em BINÁRIO: o int vai
+como os 4 bytes do int, e não como texto.
+
+2.4 Caminho de um comando
+
+    readline -> getComando() -> yyparse()  (lex.l + yacc.y)
+       -> funções do parser.c preenchem GLOBAL_DATA (CREATE/INSERT) ou QUERY (SELECT/DELETE/UPDATE)
+       -> interface() (parser.c) despacha para createTable(), insert(), handleTableOperation()...
+
+2.5 Como o WHERE é avaliado (Fonte/Expressao.c)
+
+  a) O yacc coloca cada token do WHERE numa lista, com um id numérico:
+       1 = AND/OR, 2 = relacional (=, >, ...), 7 = STRING ('texto'), 8 = coluna, 9 = número...
+  b) validaExp() rejeita comparar STRING com NÚMERO.
+  c) substitui() / converter() trocam cada coluna pelo valor dela na tupla atual:
+       - colunas 'S' e 'C' viram texto ENTRE ASPAS  ('ana')
+       - todas as outras viram double
+  d) relacoes() faz a comparação: strcmp() para STRING e comparação de double para números.
+  e) logPosfixa() resolve AND/OR.
+
+Detalhe importante: um literal digitado pelo usuário no WHERE ('2024-01-01') chega na lista
+como STRING e COM as aspas.
+
+
+================================================================================================
+3. PROBLEMAS IDENTIFICADOS E DIAGNÓSTICO
+================================================================================================
+
+P1. O lexer não conhecia a palavra DATE.
+    Diagnóstico: em lex.l não havia regra para "date". A palavra casava com a regra genérica de
+    identificador [a-zA-Z_...]* e virava o token OBJECT, ou seja, o nome de um objeto.
+
+P2. A gramática não tinha DATE como tipo.
+    Diagnóstico: a regra "type:" do yacc.y só aceitava INTEGER, VARCHAR, DOUBLE e CHAR. Como
+    "date" chegava como OBJECT no lugar de um tipo, o parser dava erro e, com step == 2,
+    imprimia "Column not specified correctly.".
+
+P3. Não havia letra livre óbvia para o tipo.
+    Diagnóstico: a escolha natural, 'D', já é o DOUBLE. Usar 'D' quebraria todas as tabelas
+    com double. Foi escolhida a letra 'T' (de "Time/daTa"), que não era usada.
+
+P4. O CREATE TABLE não saberia quantos bytes reservar.
+    Diagnóstico: createTable() calcula o "size" de cada coluna com if/else por tipo. Para um
+    tipo desconhecido, "size" ficava com o valor da coluna anterior (ou lixo).
+
+P5. O INSERT não aceitaria nem gravaria a data.
+    Diagnóstico, em vários pontos:
+      - typesCompatible(): o literal '2024-01-01' chega com tipo 'S' (string) e não era
+        considerado compatível com a coluna date.
+      - insert() sem lista de colunas compara s_insert->type[i] == esquema.tipo, então 'S' != 'T'.
+      - finalizaInsert() grava os bytes com if/else por tipo. Para um tipo desconhecido NÃO
+        gravava nada, o offset não andava e a tupla ficava CORROMPIDA.
+      - Não existia nenhuma validação de data (mês 13, dia 31 de fevereiro, etc.).
+
+P6. O SELECT não exibiria a data.
+    Diagnóstico: adcResultado() copia o valor por tipo e printConsulta() imprime por tipo.
+    Um tipo desconhecido não era copiado nem impresso.
+
+P7. O WHERE não compararia datas.
+    Diagnóstico: uma coluna 'T' seria classificada como NÚMERO (tudo que não é S/C). O literal
+    '2024-01-01' é STRING. Assim validaExp() rejeitaria com "Operação entre tipos diferentes
+    inválida". Além disso, o usuário poderia digitar a data em formatos diferentes.
+
+P8. UPDATE, PK/FK, \t e help não conheciam o tipo.
+    Diagnóstico: validaTypesUpdate()/op_update(), verificaChavePK()/verificaChaveFK(),
+    printTable() e help() também fazem if/else por tipo.
+
+P9. (BUG PRÉ-EXISTENTE, descoberto durante os testes) insereValor() em dictionary.c usava
+    a variável "nTam" sem inicializar para os tipos D e T. Ver seção 8.
+
+P10. (BUG PRÉ-EXISTENTE, descoberto durante o projeto) op_update() não limpava o byte de NULL
+    da coluna atualizada. Ver seção 8.
+
+
+================================================================================================
+4. ESTRATÉGIA ADOTADA (MODELO A)
+================================================================================================
+
+4.1 Decisões
+
+  * Letra do tipo no esquema: 'T'.
+  * Armazenamento em disco: INTEIRO de 4 bytes no formato AAAAMMDD.
+        2000-05-20  ->  20000520
+  * Formato canônico interno: 'AAAA-MM-DD' (ISO 8601).
+  * Formatos aceitos na ENTRADA (INSERT, UPDATE e WHERE):
+        'AAAA-MM-DD'   e   'DD/MM/AAAA'
+    A entrada é sempre convertida para a forma canônica antes de seguir pelo sistema.
+  * Formatos de EXIBIÇÃO (SELECT), escolhidos pelo usuário com um comando novo:
+        SET DATESTYLE ISO;   ->  2000-05-20   (padrão)
+        SET DATESTYLE BR;    ->  20/05/2000
+  * Coluna date omitida no INSERT -> NULL de verdade (byte de NULL = 1).
+  * WHERE: a coluna date é transformada no texto 'AAAA-MM-DD', e os literais comparados com
+    ela também são convertidos para 'AAAA-MM-DD'. A comparação usa o strcmp() que já existia.
+
+4.2 Por que funciona comparar datas como texto?
+
+No formato AAAA-MM-DD, com ano de 4 dígitos e mês e dia com 2 dígitos, a ORDEM ALFABÉTICA É
+IGUAL À ORDEM CRONOLÓGICA:
+
+    '1995-03-15' < '2000-05-20' < '2010-12-31'     (strcmp e calendário concordam)
+
+Isso NÃO vale para DD/MM/AAAA: '31/01/2000' > '01/12/2025' em ordem alfabética, mesmo sendo
+uma data anterior. Por isso o WHERE converte tudo para ISO antes de comparar.
+
+4.3 Por que guardar como inteiro AAAAMMDD?
+
+  * Ocupa 4 bytes, contra 10 se fosse texto.
+  * O valor é legível ao depurar: 20000520 é visivelmente 2000-05-20.
+  * Conversão trivial: ano = v/10000, mês = (v/100)%100, dia = v%100.
+  * Os inteiros AAAAMMDD também têm ordem igual à cronológica, o que ajuda em melhorias futuras.
+
+4.4 Alternativas analisadas e descartadas
+
+  B) Guardar como inteiro e comparar como número no WHERE. Exigiria mudar validaExp() e
+     substitui() para converter o literal STRING em número, o que mexe muito mais no avaliador
+     de expressões (e o avaliador tem bugs antigos, ver seção 9).
+  C) Guardar como varchar(10). Seria o mais simples, mas não valida nada, gasta mais espaço e
+     não seria de fato um "tipo" novo.
+
+
+================================================================================================
+5. CAMINHO COMPLETO DE UMA DATA DENTRO DO SISTEMA
+================================================================================================
+
+  CREATE TABLE p (id int primary key, nasc date);
+     lex.l: "date" -> token DATE
+     yacc.y: type: DATE {setColumnTypeCreate('T');}
+     sqlcommands.c createTable(): tipo 'T' -> size = 4
+     fs_schema.dat recebe a coluna "nasc", tipo 'T', tam 4
+
+  INSERT INTO p VALUES (1, '15/03/1995');
+     lexer: '15/03/1995' -> STRING; setValueInsert tira as aspas -> 15/03/1995 (tipo 'S')
+     insert(): 'S' em coluna 'T' -> trata como 'T'
+     validaENormalizaData(): valida e troca por "1995-03-15"
+     insereValor(): copia o texto "1995-03-15" para a lista de colunas
+     finalizaInsert(): índice B+ da PK usa o texto canônico; textoParaData -> 19950315;
+                       memcpy de 4 bytes na tupla
+
+  SELECT * FROM p WHERE nasc >= '01/01/1990';
+     handleTableOperation() -> normalizaDatasWhere(): literal vira '1990-01-01'
+     getPage(): lê os 4 bytes da coluna (genérico, sem mudança)
+     Expressao.c substitui()/converter(): coluna 'T' -> texto '1995-03-15' (id STRING)
+     relacoes(): strcmp("'1995-03-15'", "'1990-01-01'") >= 0 -> verdadeiro
+     adcResultado(): copia o int; printConsulta(): dataParaTextoExibicao() -> ISO ou BR
+
+
+================================================================================================
+6. ARQUIVOS CRIADOS
+================================================================================================
+
+------------------------------------------------------------------------------------------------
+6.1  Fonte/tipoData.h   (NOVO)
+------------------------------------------------------------------------------------------------
+
+POR QUE FOI CRIADO:
+  Toda a lógica específica de data (validar, converter texto <-> inteiro, formatar e guardar o
+  estilo de exibição) fica concentrada num único módulo. Assim os outros arquivos só CHAMAM
+  funções, sem repetir regra de calendário. Se um dia for preciso aceitar outro formato, muda-se
+  um único lugar. O Makefile compila "$(wildcard *.c)", então o arquivo .c novo entra no build
+  automaticamente, sem precisar mexer no Makefile.
+
+CÓDIGO COMPLETO (comentado):
+
+    #pragma once
+
+    /* TIPO DATE (DATA) DO UFFSDB
+       Letra do tipo no esquema (fs_schema.dat): 'T'   ('D' já é usado pelo tipo DOUBLE).
+       Armazenamento: inteiro de 4 bytes no formato AAAAMMDD.   Ex.: 2024-03-15 -> 20240315
+       Formatos aceitos na entrada (INSERT, UPDATE e WHERE):
+           'AAAA-MM-DD'  (ISO, formato canônico interno)
+           'DD/MM/AAAA'  (formato brasileiro)
+       Formatos de exibição (SELECT), escolhidos com o comando:
+           SET DATESTYLE ISO;   ->  2024-03-15   (padrão)
+           SET DATESTYLE BR;    ->  15/03/2024                                     */
+
+    #define TIPO_DATA 'T'               // documenta a letra escolhida
+
+    #define TAMANHO_TEXTO_DATA 11       // "AAAA-MM-DD" (10 caracteres) + '\0'
+                                        // usado para declarar buffers de texto de data
+
+    #define ESTILO_DATA_ISO 0           // exibição AAAA-MM-DD
+    #define ESTILO_DATA_BR 1            // exibição DD/MM/AAAA
+
+    /* Converte um texto ('AAAA-MM-DD' ou 'DD/MM/AAAA', com ou sem aspas simples) para o inteiro
+     * AAAAMMDD. Valida mês (1-12), dia (de acordo com o mês e ano bissexto) e ano (1-9999).
+     * Retorna 1 se a data é válida (e preenche *saida) ou 0 caso contrário. */
+    int textoParaData(const char *texto, int *saida);
+
+    /* Formata o inteiro AAAAMMDD como texto no estilo pedido. saida >= TAMANHO_TEXTO_DATA bytes. */
+    void dataParaTexto(int data, char *saida, int estilo);
+
+    /* Formata a data no estilo de exibição atual da sessão (definido por SET DATESTYLE). */
+    void dataParaTextoExibicao(int data, char *saida);
+
+    /* Normaliza um texto de data para o formato canônico 'AAAA-MM-DD' (sem aspas).
+     * Retorna 1 se válido, 0 caso contrário. */
+    int normalizaTextoData(const char *texto, char *saida);
+
+    /* Define o estilo de exibição a partir de "ISO" ou "BR" (sem diferenciar maiúsculas).
+     * Retorna 1 se o estilo é válido, 0 caso contrário. */
+    int defineEstiloData(const char *nome);
+
+    /* Retorna o estilo de exibição de datas atual. */
+    int estiloDataAtual();
+
+------------------------------------------------------------------------------------------------
+6.2  Fonte/tipoData.c   (NOVO)
+------------------------------------------------------------------------------------------------
+
+POR QUE FOI CRIADO:
+  Implementa as funções declaradas em tipoData.h. É o "coração" do tipo date.
+
+CÓDIGO COMPLETO (comentado):
+
+    #include <stdio.h>
+    #include <string.h>
+    #include <strings.h>   // strcasecmp(): comparação sem diferenciar maiúsculas/minúsculas
+    #include <ctype.h>     // isdigit()
+
+    #include "tipoData.h"
+
+    // Estilo de exibição das datas na sessão atual (alterado por SET DATESTYLE).
+    // "static" = visível só dentro deste arquivo; os outros acessam por funções.
+    // Começa em ISO. Não é gravado em disco: volta a ISO quando o programa reinicia
+    // (mesmo comportamento do SET DATESTYLE do PostgreSQL, que vale para a sessão).
+    static int estiloExibicao = ESTILO_DATA_ISO;
+
+    // Regra do calendário gregoriano: divisível por 4, exceto os centenários,
+    // a não ser que também sejam divisíveis por 400 (2000 é bissexto, 1900 não).
+    static int ehBissexto(int ano)
+    {
+        return (ano % 4 == 0 && ano % 100 != 0) || (ano % 400 == 0);
+    }
+
+    // Quantidade de dias do mês; fevereiro depende do ano.
+    static int diasNoMes(int mes, int ano)
+    {
+        static const int dias[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        if (mes == 2 && ehBissexto(ano))
+            return 29;
+        return dias[mes - 1];
+    }
+
+    // Lê exatamente n dígitos a partir de s. Retorna -1 se algum caractere não for dígito.
+    // Usar uma função própria (e não atoi/sscanf) garante que "2O24" (letra O) ou "20 4"
+    // sejam REJEITADOS: atoi aceitaria parte do texto sem avisar.
+    static int leDigitos(const char *s, int n)
+    {
+        int valor = 0;
+        for (int i = 0; i < n; i++)
+        {
+            if (!isdigit((unsigned char)s[i]))
+                return -1;
+            valor = valor * 10 + (s[i] - '0');
+        }
+        return valor;
+    }
+
+    int textoParaData(const char *texto, int *saida)
+    {
+        if (texto == NULL)
+            return 0;
+
+        // Remove aspas simples, caso o texto venha do lexer ('2024-01-01').
+        // No WHERE o literal chega COM aspas; no INSERT o parser já tirou as aspas.
+        // Aceitar os dois casos permite usar a mesma função em todo lugar.
+        char buf[TAMANHO_TEXTO_DATA];
+        size_t len = strlen(texto);
+        if (len >= 2 && texto[0] == '\'' && texto[len - 1] == '\'')
+        {
+            texto++;
+            len -= 2;
+        }
+        // Os dois formatos aceitos têm exatamente 10 caracteres.
+        if (len != 10)
+            return 0;
+        memcpy(buf, texto, 10);
+        buf[10] = '\0';
+
+        int ano, mes, dia;
+        if (buf[4] == '-' && buf[7] == '-')
+        { // AAAA-MM-DD  (posições: 0123-56-89)
+            ano = leDigitos(buf, 4);
+            mes = leDigitos(buf + 5, 2);
+            dia = leDigitos(buf + 8, 2);
+        }
+        else if (buf[2] == '/' && buf[5] == '/')
+        { // DD/MM/AAAA  (posições: 01/34/6789)
+            dia = leDigitos(buf, 2);
+            mes = leDigitos(buf + 3, 2);
+            ano = leDigitos(buf + 6, 4);
+        }
+        else
+            return 0;   // separadores em posições erradas -> não é data
+
+        // leDigitos devolve -1 em caso de não-dígito; as comparações < 1 cobrem isso.
+        if (ano < 1 || mes < 1 || mes > 12 || dia < 1)
+            return 0;
+        if (dia > diasNoMes(mes, ano))   // ex.: 2023-02-29, 2023-04-31
+            return 0;
+
+        *saida = ano * 10000 + mes * 100 + dia;   // AAAAMMDD
+        return 1;
+    }
+
+    void dataParaTexto(int data, char *saida, int estilo)
+    {
+        // Decompõe AAAAMMDD
+        int ano = data / 10000;
+        int mes = (data / 100) % 100;
+        int dia = data % 100;
+
+        // Buffer maior que o necessário: o compilador (gcc -Wformat-truncation) não consegue
+        // provar que o ano tem no máximo 4 dígitos e gerava warning ao escrever direto em
+        // 'saida'. Formatamos num buffer folgado e copiamos com tamanho controlado.
+        char temp[32];
+        if (estilo == ESTILO_DATA_BR)
+            snprintf(temp, sizeof(temp), "%02d/%02d/%04d", dia, mes, ano);
+        else
+            snprintf(temp, sizeof(temp), "%04d-%02d-%02d", ano, mes, dia);
+
+        strncpy(saida, temp, TAMANHO_TEXTO_DATA - 1);
+        saida[TAMANHO_TEXTO_DATA - 1] = '\0';
+    }
+
+    // Atalho usado pelo SELECT: formata no estilo escolhido pelo usuário.
+    void dataParaTextoExibicao(int data, char *saida)
+    {
+        dataParaTexto(data, saida, estiloExibicao);
+    }
+
+    // Valida + converte para o formato canônico ISO. Usada no INSERT e no WHERE para que todo
+    // o resto do sistema só veja um formato. Isso é importante, por exemplo, para o índice B+
+    // (que compara texto): sem a normalização, '01/01/2024' e '2024-01-01' seriam chaves
+    // diferentes.
+    int normalizaTextoData(const char *texto, char *saida)
+    {
+        int data;
+        if (!textoParaData(texto, &data))
+            return 0;
+        dataParaTexto(data, saida, ESTILO_DATA_ISO);
+        return 1;
+    }
+
+    // Chamada pelo comando SET DATESTYLE.
+    int defineEstiloData(const char *nome)
+    {
+        if (strcasecmp(nome, "ISO") == 0)
+            estiloExibicao = ESTILO_DATA_ISO;
+        else if (strcasecmp(nome, "BR") == 0)
+            estiloExibicao = ESTILO_DATA_BR;
+        else
+            return 0;
+        return 1;
+    }
+
+    int estiloDataAtual()
+    {
+        return estiloExibicao;
+    }
+
+
+================================================================================================
+7. ARQUIVOS ALTERADOS
+================================================================================================
+
+------------------------------------------------------------------------------------------------
+7.1  Fonte/interface/lex.l   (analisador léxico — Flex)        linhas 40–41
+------------------------------------------------------------------------------------------------
+
+PROBLEMA (P1): "date" virava OBJECT (identificador), então o parser nunca via um tipo.
+
+DIAGNÓSTICO: as palavras reservadas são regras do tipo (?i:PALAVRA) return TOKEN; (o "?i"
+torna a palavra case-insensitive). Não existia regra para DATE.
+
+ANTES:
+    (?i:DOUBLE)						return DOUBLE;
+    (?i:PRIMARY)					return PRIMARY;
+
+DEPOIS:
+    (?i:DOUBLE)						return DOUBLE;
+    (?i:DATE)						return DATE;        // tipo novo no CREATE TABLE
+    (?i:DATESTYLE)					return DATESTYLE;   // comando SET DATESTYLE ISO|BR
+    (?i:PRIMARY)					return PRIMARY;
+
+POR QUE FUNCIONA SEM CONFLITO:
+  * O Flex escolhe sempre o casamento MAIS LONGO. Por isso:
+      "database"  -> casa (?i:DATABASE), com 8 letras > 4 de DATE  -> continua DATABASE
+      "datestyle" -> casa (?i:DATESTYLE), com 9 letras              -> DATESTYLE
+      "dates", "data" -> o identificador genérico casa mais letras    -> OBJECT (nome comum)
+  * Empate de tamanho ("date" casa DATE e também o identificador genérico): o Flex usa a
+    regra que aparece PRIMEIRO no arquivo. As palavras reservadas estão antes da regra de
+    identificador, então "date" vira DATE.
+  * Efeito colateral: "date" passou a ser palavra reservada e não pode mais ser nome de coluna
+    ou tabela, igual a "int", "char", etc. Nomes como "data" ou "dt" continuam funcionando.
+
+------------------------------------------------------------------------------------------------
+7.2  Fonte/interface/yacc.y   (gramática — Bison)     linhas 53–54, 58, 120–126, 188
+------------------------------------------------------------------------------------------------
+
+PROBLEMA (P2): a regra "type" não tinha DATE. Também não havia como trocar o formato de
+exibição.
+
+(a) Declaração dos tokens novos — linhas 53–54
+
+ANTES:
+        DELETE      DELETE_HISTORY  UPDATE  SET         FOREIGN;
+
+DEPOIS:
+        DELETE      DELETE_HISTORY  UPDATE  SET         FOREIGN
+        DATE        DATESTYLE;
+
+POR QUÊ: todo token que o lexer retorna precisa ser declarado com %token. O Bison gera, no
+y.tab.h, as constantes DATE e DATESTYLE que o lex.l usa no "return".
+
+(b) Novo comando aceito no início de uma linha — linha 58
+
+ANTES:
+    start: insert | select | delete | update | create_table | create_database | drop_table | drop_database
+         | table_attr | ...
+
+DEPOIS:
+    start: insert | select | delete | update | create_table | create_database | drop_table | drop_database
+         | set_datestyle
+         | table_attr | ...
+
+POR QUÊ: "start" é a regra raiz. Cada comando possível precisa estar listado nela. Não há
+conflito com o UPDATE, porque o UPDATE começa com o token UPDATE e o novo comando começa com
+SET (o token SET já existia, usado dentro do UPDATE ... SET).
+
+(c) Regra do comando SET DATESTYLE — linhas 120–126 (NOVA)
+
+    /* SET DATESTYLE: escolhe o formato de exibição das datas (ISO ou BR).
+     * O ';' é opcional (ver "CORREÇÃO POSTERIOR" abaixo). */
+    set_datestyle: SET DATESTYLE OBJECT {setDateStyle(yylval.strval);} fim_datestyle
+                   {GLOBAL_PARSER.consoleFlag = 1; return 0;};
+
+    fim_datestyle: semicolon | /* sem ';' */ ;
+
+COMO FUNCIONA:
+  * "ISO" e "BR" não são palavras reservadas: chegam como OBJECT (identificador comum), e o
+    texto vem em yylval.strval (o lex.l faz yylval.strval = yytext para OBJECT).
+  * A ação {setDateStyle(...)} fica NO MEIO da regra (mid-rule action), logo após o OBJECT,
+    ANTES de ler o ";". Isso é proposital: depois que o próximo token é lido, o buffer do
+    yytext muda. Esse é o mesmo padrão que o projeto já usa em "OBJECT {setObjName(yytext);}
+    semicolon" no DROP TABLE e no CREATE DATABASE.
+  * GLOBAL_PARSER.mode continua 0, então a função interface() não executa nenhuma operação
+    de tabela depois. "consoleFlag = 1; return 0;" é o mesmo padrão de \l, help etc.
+
+CORREÇÃO POSTERIOR (problema encontrado nos testes manuais):
+  PROBLEMA: na primeira versão a regra terminava com "semicolon" obrigatório. Ao digitar
+  "set datestyle br" sem ';', o terminal mostrava:
+        teste=# set datestyle br
+        SET
+        ERROR: syntax error.
+  DIAGNÓSTICO: cada linha digitada é passada sozinha ao yyparse() (getComando() em
+  commandHandler.c usa fmemopen sobre a linha). A ação do meio da regra já tinha rodado
+  (por isso o estilo mudava e aparecia "SET"), mas em seguida o parser chegava ao fim da
+  linha esperando ';', não o encontrava e chamava yyerror(). Isso fazia a interface()
+  imprimir "ERROR: syntax error.". O comando FUNCIONAVA, mas mostrava um erro falso.
+  SOLUÇÃO: criar a regra "fim_datestyle", que aceita ';' ou nada. Assim "set datestyle br"
+  e "set datestyle br;" são ambos aceitos sem erro. Não gera conflito no Bison, porque
+  depois de set_datestyle só pode vir o fim da entrada.
+
+(d) DATE como tipo de coluna — linha 188
+
+ANTES:
+    type: INTEGER {setColumnTypeCreate('I');}
+        | VARCHAR {setColumnTypeCreate('S');} parentesis_open NUMBER {setColumnSizeCreate(yylval.strval);} parentesis_close
+        | DOUBLE {setColumnTypeCreate('D');};
+        | CHAR {setColumnTypeCreate('C');};
+
+DEPOIS:
+    type: INTEGER {setColumnTypeCreate('I');}
+        | VARCHAR {setColumnTypeCreate('S');} parentesis_open NUMBER {setColumnSizeCreate(yylval.strval);} parentesis_close
+        | DATE {setColumnTypeCreate('T');}          // <-- NOVO: coluna date recebe a letra 'T'
+        | DOUBLE {setColumnTypeCreate('D');};
+        | CHAR {setColumnTypeCreate('C');};
+
+POR QUÊ: setColumnTypeCreate() (parser.c) grava a letra do tipo em GLOBAL_DATA.type[coluna].
+Depois, createTable() usa essa letra. A letra 'T' foi escolhida porque 'D' já é DOUBLE (P3).
+OBS: a linha nova foi colocada ANTES de "DOUBLE ... ;" porque o código original tem um ";"
+depois da ação do DOUBLE (uma peculiaridade que o Bison tolera). Inserir antes dele evita
+mexer nessa linha.
+
+------------------------------------------------------------------------------------------------
+7.3  Fonte/interface/parser.h        linhas 114–116
+------------------------------------------------------------------------------------------------
+
+ANTES: (não existia)
+
+DEPOIS:
+    /* Define o estilo de exibição das datas (comando SET DATESTYLE ISO|BR).
+     */
+    void setDateStyle(char *estilo);
+
+POR QUÊ: o código gerado pelo Bison (y.tab.c) chama setDateStyle() e inclui parser.h. Sem o
+protótipo, o compilador avisaria de "implicit declaration". Esse arquivo já é o lugar onde o
+projeto declara todas as funções chamadas pela gramática (setColumnTypeCreate,
+setColumnPKCreate...).
+
+------------------------------------------------------------------------------------------------
+7.4  Fonte/interface/parser.c        linhas 17 e 204–209
+------------------------------------------------------------------------------------------------
+
+(a) Include — linha 17
+
+ANTES:
+    #include "../bufferManager.h"
+    #include "parser.h"
+DEPOIS:
+    #include "../bufferManager.h"
+    #include "../tipoData.h"          // para usar defineEstiloData()
+    #include "parser.h"
+
+(b) Função nova — linhas 204–209
+
+    void setDateStyle(char *estilo) {
+        if (defineEstiloData(estilo))      // "ISO"/"BR" em qualquer combinação de maiúsculas
+            printf("SET\n");               // mesma resposta do PostgreSQL
+        else
+            printf("ERROR: invalid value for DATESTYLE: \"%s\". Use ISO (AAAA-MM-DD) or BR (DD/MM/AAAA).\n", estilo);
+    }
+
+POR QUÊ: o parser.c é a "ponte" entre a gramática e o resto do sistema. A função só traduz o
+comando em uma chamada ao módulo tipoData e dá o retorno ao usuário. A regra de quais estilos
+existem fica no tipoData.c.
+
+------------------------------------------------------------------------------------------------
+7.5  Fonte/interface/commandHandler.c        linha 12
+------------------------------------------------------------------------------------------------
+
+ANTES:
+    char *comandos[] = {"select", "from", "where", "insert into", "values", "drop", "create",
+                        "table", "database", "index on", "int", "varchar", "char", NULL};
+DEPOIS:
+    char *comandos[] = {"select", "from", "where", "insert into", "values", "drop", "create",
+                        "table", "database", "index on", "int", "varchar", "char",
+                        "double", "date", "set datestyle", NULL};
+
+POR QUÊ: este vetor alimenta o autocompletar da tecla TAB (biblioteca readline). Foram
+adicionados "date" e "set datestyle" (as novidades) e também "double", que é um tipo antigo
+mas faltava na lista. Melhoria só de usabilidade; não afeta a lógica.
+
+------------------------------------------------------------------------------------------------
+7.6  Fonte/macros.h        linha 31
+------------------------------------------------------------------------------------------------
+
+ANTES:
+    #define ERRO_LEITURA_DADOS_ATUALIZADOS -22
+
+DEPOIS:
+    #define ERRO_LEITURA_DADOS_ATUALIZADOS -22
+    #define ERRO_NO_TIPO_DATA -23          // valor inválido para coluna date
+
+POR QUÊ: o projeto tem um código de erro por tipo (ERRO_NO_TIPO_INTEIRO -1, ERRO_NO_TIPO_CHAR
+-12, ERRO_NO_TIPO_DOUBLE -13). finalizaInsert() devolve esse código quando não consegue
+converter a data. Usamos -23, o próximo número livre.
+
+------------------------------------------------------------------------------------------------
+7.7  Fonte/sqlcommands.c   (execução dos comandos SQL)  — 15 pontos alterados
+------------------------------------------------------------------------------------------------
+
+(1) Include — linha 18
+
+    #include "bufferManager.h"
+    #include "tipoData.h"                // NOVO
+
+(2) Função auxiliar nova validaENormalizaData() — linhas 33–52
+
+PROBLEMA: o INSERT precisa (a) rejeitar datas inválidas com uma mensagem clara e (b) entregar
+ao resto do sistema SEMPRE o mesmo formato de texto. O índice B+ da PK compara TEXTO com
+strcmp: sem normalizar, '01/01/2024' e '2024-01-01' seriam aceitos como chaves diferentes e a
+PK seria violada.
+
+CÓDIGO NOVO:
+    /*
+    Valida um valor de INSERT destinado a uma coluna DATE e o troca pela forma canônica
+    'AAAA-MM-DD' (aceita 'AAAA-MM-DD' ou 'DD/MM/AAAA'). Assim, tudo que vem depois
+    (índice B+, verificação de PK/FK e gravação) recebe sempre o mesmo formato.
+    Retorna 1 se a data é válida, 0 caso contrário (e imprime o erro).
+    */
+    static int validaENormalizaData(char **valor, char *nomeColuna)
+    {
+        char normalizada[TAMANHO_TEXTO_DATA];
+        if (!normalizaTextoData(*valor, normalizada))
+        {
+            printf("ERROR: invalid date \"%s\" for column \"%s\" (expected: 'AAAA-MM-DD' or 'DD/MM/AAAA').\n", *valor, nomeColuna);
+            return 0;
+        }
+        // char ** : a função TROCA o ponteiro do chamador pelo texto normalizado.
+        // uffslloc = alocador do projeto (contexto TEMPORARY, liberado após cada comando).
+        *valor = (char *)uffslloc(TAMANHO_TEXTO_DATA);
+        strcpy(*valor, normalizada);
+        return 1;
+    }
+
+(3) typesCompatible() — linha 89
+
+PROBLEMA: um literal entre aspas sempre chega do parser com tipo 'S'. A função dizia que 'S'
+não é compatível com a coluna 'T', e o INSERT com lista de colunas recusava a data.
+
+ANTES:
+    return (table_type == 'D' && insert_type == 'I') || ... || (table_type == 'C' && insert_type == 'S');
+DEPOIS:
+    return (table_type == 'D' && insert_type == 'I') || ... || (table_type == 'C' && insert_type == 'S')
+        || (table_type == 'T' && insert_type == 'T')     // coluna omitida: getInsertedType devolve o tipo do esquema
+        || (table_type == 'T' && insert_type == 'S');    // DATE recebe o valor como string ('AAAA-MM-DD')
+
+POR QUÊ do 'T'/'T': quando a coluna date NÃO aparece no INSERT, getInsertedType() devolve o
+próprio tipo do esquema ('T'). Sem esse par, omitir a coluna daria erro de tipo.
+Note que ('T','I') NÃO é compatível: INSERT ... VALUES (20230101) é rejeitado, porque data
+precisa vir entre aspas.
+
+(4) getInsertedValue() — linhas 185–192
+
+PROBLEMA: quando o usuário omite uma coluna no INSERT, esta função inventa um valor "vazio"
+("0" para int, "0.0" para double, "" para string). Para date não existe valor "zero" que faça
+sentido: 0000-00-00 nem é uma data válida.
+
+ANTES:
+        int maxPK = getMaxPrimaryKey(tabela->nome);
+        char tipo = retornaTamanhoTipoDoCampo(columnName, tabela);
+DEPOIS:
+        char tipo = retornaTamanhoTipoDoCampo(columnName, tabela);
+
+        // DATE não tem um valor "zero" que faça sentido: a coluna omitida fica NULL.
+        if (tipo == 'T')
+            return COLUNA_NULL;
+
+        int maxPK = getMaxPrimaryKey(tabela->nome);
+
+POR QUÊ: COLUNA_NULL é a marca que o sistema já usa para valor nulo. finalizaInsert() grava o
+byte de NULL = 1 para ela, e o SELECT exibe "NULL". A ordem das linhas também mudou para não
+chamar getMaxPrimaryKey() (que varre a tabela inteira) quando ela não é necessária.
+
+(5) verificaChaveFK() — linhas 305–312
+
+PROBLEMA: a verificação de FK sem índice B+ compara o valor por tipo. Para 'T' caía no "else"
+e devolvia ERRO_CHAVE_ESTRANGEIRA, mesmo com a data existindo na tabela referenciada.
+
+ANTES:
+        else if (c->tipoCampo == 'C') { ... return SUCCESS; }
+        else { return ERRO_CHAVE_ESTRANGEIRA; }
+DEPOIS:
+        else if (c->tipoCampo == 'C') { ... return SUCCESS; }
+        else if (c->tipoCampo == 'T')
+        { // DATE: compara o inteiro AAAAMMDD gravado com o valor informado
+            int data;
+            if (c->valorCampo != COLUNA_NULL && textoParaData(valorCampo, &data) && *(int *)c->valorCampo == data)
+            {
+                return SUCCESS;
+            }
+        }
+        else { return ERRO_CHAVE_ESTRANGEIRA; }
+
+COMO FUNCIONA: o valor lido da página (c->valorCampo) são os 4 bytes do int AAAAMMDD, então
+*(int *) lê o inteiro. O valor informado é texto e é convertido com textoParaData. A checagem
+de COLUNA_NULL evita desreferenciar o ponteiro especial ((char*)-2) de uma linha NULL.
+
+(6) verificaChavePK() — linhas 396–403
+
+Mesma lógica do item 5, retornando ERRO_CHAVE_PRIMARIA quando a data já existe:
+
+        else if (c->tipoCampo == 'T')
+        { // DATE: compara o inteiro AAAAMMDD gravado com o valor informado
+            int data;
+            if (c->valorCampo != COLUNA_NULL && textoParaData(valorCampo, &data) && *(int *)c->valorCampo == data)
+            {
+                return ERRO_CHAVE_PRIMARIA;
+            }
+        }
+
+OBS: hoje o caminho principal de PK é o índice B+ (dentro de finalizaInsert). Esta função foi
+atualizada para manter coerência com os outros tipos, caso volte a ser usada.
+
+(7) finalizaInsert() — gravação dos bytes — linhas 710–725
+
+PROBLEMA (o mais grave): a gravação de cada coluna na tupla é um if/else por tipo. Para 'T'
+nenhum ramo executava, o "offsetBuffer" não avançava e as colunas seguintes eram gravadas no
+lugar errado (tupla corrompida).
+
+ANTES:
+        else if (auxT[t].tipo == 'C')
+        { // Grava um dado do tipo char.
+            ...
+        }
+    }   // fim do for das colunas
+
+DEPOIS:
+        else if (auxT[t].tipo == 'C')
+        { // Grava um dado do tipo char.
+            ...
+        }
+        else if (auxT[t].tipo == 'T')
+        { // Grava um dado do tipo date como inteiro AAAAMMDD (4 bytes).
+            int valorData = 0;
+            if (bufferTuple[offsetNull - 1] == 0) // só converte se a coluna não for NULL
+            {
+                if (!textoParaData(auxC->valorCampo, &valorData))
+                {
+                    printf("ERROR: column \"%s\" expect date ('AAAA-MM-DD' or 'DD/MM/AAAA').\n", auxC->nomeCampo);
+                    erro = ERRO_NO_TIPO_DATA;
+                    goto fim;    // mesmo tratamento de erro dos tipos D e C
+                }
+            }
+            memcpy(bufferTuple + offsetBuffer, &valorData, sizeof(int));  // 4 bytes binários
+            offsetBuffer += sizeof(int);                                  // avança para a próxima coluna
+            DEBUG_PRINT("INSERT - Date value written in file: %d", valorData);
+        }
+    }
+
+POR QUE "bufferTuple[offsetNull - 1]": um pouco antes, no mesmo laço, o código original já
+grava o byte de NULL da coluna atual e faz offsetNull++. Quando o valor é COLUNA_NULL, ele
+troca valorCampo pela string "0" (que NÃO é uma data válida). Olhar o byte de NULL recém-
+gravado (posição offsetNull - 1) diz se a coluna é nula. Nesse caso os 4 bytes são gravados
+como 0 e o byte de NULL faz o SELECT mostrar "NULL".
+
+(8) insert() — caminho COM lista de colunas — linhas 798–801
+
+    INSERT INTO p (id, nasc) VALUES (1, '2000-01-01');
+
+ANTES:
+                        else if (esquema->tipo == 'S' && ... strlen(valor) > esquema->tam)
+                        { ... flag = 1; }
+                        else
+                        { colunas = insereValor(tabela, colunas, esquema->nome, valor); }
+DEPOIS:
+                        else if (esquema->tipo == 'S' && ... strlen(valor) > esquema->tam)
+                        { ... flag = 1; }
+                        else if (esquema->tipo == 'T' && valor != NULL && valor != COLUNA_NULL && !validaENormalizaData(&valor, esquema->nome))
+                        {
+                            flag = 1;      // data inválida: cancela o INSERT inteiro
+                        }
+                        else
+                        { colunas = insereValor(tabela, colunas, esquema->nome, valor); }
+
+POR QUÊ: segue o padrão já existente (int fora do intervalo, string longa demais). A validação
+acontece ANTES de qualquer gravação, então uma data inválida não deixa lixo no disco. Quando é
+válida, "valor" já sai daqui no formato 'AAAA-MM-DD' (o &valor permite a troca do ponteiro).
+valor != COLUNA_NULL: coluna omitida (NULL) não é validada.
+
+(9) insert() — caminho SEM lista de colunas: conversão de tipo — linhas 837–841
+
+    INSERT INTO p VALUES (1, '2000-01-01');
+
+PROBLEMA: neste caminho, a checagem é "s_insert->type[i] == tabela->esquema[i].tipo". O
+literal chega como 'S' e a coluna é 'T', então o INSERT era recusado.
+
+ANTES: (o código já fazia esse ajuste para char e double)
+                if (s_insert->type[i] == 'I' && tabela->esquema[i].tipo == 'D')
+                {
+                    s_insert->type[i] = 'D';
+                }
+DEPOIS:
+                if (s_insert->type[i] == 'I' && tabela->esquema[i].tipo == 'D')
+                {
+                    s_insert->type[i] = 'D';
+                }
+
+                // literal string ('AAAA-MM-DD') inserido em coluna DATE
+                if (s_insert->type[i] == 'S' && tabela->esquema[i].tipo == 'T')
+                {
+                    s_insert->type[i] = 'T';
+                }
+
+POR QUÊ: é o mesmo mecanismo que já existia para "inteiro digitado em coluna double" e
+"string de 1 letra em coluna char". Se o texto não for uma data, quem barra é o item 10.
+
+(10) insert() — caminho SEM lista de colunas: validação — linhas 855–858
+
+ANTES:
+                        else if (tabela->esquema[i].tipo == 'S' && ... ) { ... flag = 1; }
+                        else { colunas = insereValor(...); }
+DEPOIS:
+                        else if (tabela->esquema[i].tipo == 'S' && ... ) { ... flag = 1; }
+                        else if (tabela->esquema[i].tipo == 'T' && s_insert->values[i] != NULL && s_insert->values[i] != COLUNA_NULL && !validaENormalizaData(&s_insert->values[i], tabela->esquema[i].nome))
+                        {
+                            flag = 1;
+                        }
+                        else { colunas = insereValor(...); }
+
+Mesma ideia do item 8, aplicada ao outro caminho do INSERT.
+
+(11) printConsulta() — exibição no SELECT — linhas 1047–1052
+
+PROBLEMA: a impressão de cada valor é um if/else por tipo. Para 'T' nada era impresso e a
+coluna ficava vazia, desalinhando a tabela.
+
+ANTES:
+                else if (ij->id == 'D')
+                {
+                    double *n = (double *)(ij->token);
+                    printf(" %-10f ", *n);
+                }
+DEPOIS:
+                else if (ij->id == 'D')
+                {
+                    double *n = (double *)(ij->token);
+                    printf(" %-10f ", *n);
+                }
+                else if (ij->id == 'T')
+                { // DATE: formata AAAAMMDD conforme o SET DATESTYLE atual (ISO ou BR)
+                    char textoData[TAMANHO_TEXTO_DATA];
+                    dataParaTextoExibicao(*(int *)(ij->token), textoData);
+                    printf(" %-10s ", textoData);    // 10 caracteres: cabe na largura padrão
+                }
+
+POR QUÊ: este é o ÚNICO lugar em que a data vira texto para o usuário. Por isso é aqui que
+o estilo ISO/BR é aplicado. O cabeçalho usa largura 10 para tudo que não é 'S', e uma data
+tem exatamente 10 caracteres, então o alinhamento fica correto. O valor NULL já é tratado
+antes, no if (ij->token == COLUNA_NULL) que o código original tinha.
+
+(12) adcResultado() — cópia do valor para o resultado — linha 1083
+
+PROBLEMA: esta função copia o valor de cada coluna da página para a lista de resultado. Para
+'T' nenhum ramo copiava, nw->token ficava indefinido e o printConsulta leria lixo.
+
+ANTES:
+            else if (c->tipoCampo == 'I')
+            {
+                int *n = uffslloc(sizeof(int));
+                *n = *(int *)(c->valorCampo);
+                nw->token = (void *)n;
+            }
+DEPOIS:
+            else if (c->tipoCampo == 'I' || c->tipoCampo == 'T') // DATE também é um int (AAAAMMDD)
+            {
+                int *n = uffslloc(sizeof(int));
+                *n = *(int *)(c->valorCampo);
+                nw->token = (void *)n;
+            }
+
+POR QUÊ: em memória, a date é exatamente um int de 4 bytes, então a cópia é idêntica à do
+int. O "id" do resultado continua sendo 'T' (nw->id = c->tipoCampo, linha anterior), e é isso
+que faz o printConsulta formatar como data e não como número.
+
+(13) validaTypesUpdate() — validação no UPDATE — linhas 1314–1322
+
+    UPDATE p SET nasc = '31/12/1999' WHERE id = 1;
+
+ANTES: (sem tratamento; identificaTipoValor("1999-12-31") devolve 'S', e typesCompatible
+       ('T','S') agora passa, mas nada validava se o texto era mesmo uma data)
+
+DEPOIS (inserido antes da validação de char):
+            if (expectedType == 'T')
+            {
+                int data;
+                if (!textoParaData(newValue, &data))
+                {
+                    printf("ERROR: invalid date \"%s\" for column \"%s\" (expected: 'AAAA-MM-DD' or 'DD/MM/AAAA').\n", newValue, columnName);
+                    return 0;     // aborta o UPDATE inteiro ("UPDATE aborted due to type validation error.")
+                }
+            }
+
+POR QUÊ: o UPDATE valida TODOS os valores antes de alterar qualquer tupla. Uma data inválida
+cancela o comando sem mudar nada. adcUpdateValue() (parser.c) já remove as aspas, então o
+newValue chega como 1999-12-31.
+
+(14) op_update() — gravação no UPDATE — linhas 1393–1395 e 1409–1415
+
+(a) Gravação da data (linhas 1409–1415)
+
+PROBLEMA: o UPDATE grava o novo valor direto na página com if/else por tipo. Para tipos não
+listados caía no "else", que copia o TEXTO com memcpy. Para date isso gravaria os 4 primeiros
+caracteres de "1999-12-31" ("1999") como se fossem o int. Valor errado.
+
+ANTES:
+                        else if (col.tipoCampo == 'D') { double v = atof(newValue); ... memcpy(...); }
+                        else { ... memcpy(end_data, newValue, tamanho); }   // cópia de texto
+DEPOIS:
+                        else if (col.tipoCampo == 'D') { double v = atof(newValue); ... memcpy(...); }
+                        else if (col.tipoCampo == 'T')
+                        { // DATE: já validada em validaTypesUpdate, grava como inteiro AAAAMMDD
+                            int v = 0;
+                            textoParaData(newValue, &v);
+                            void *end_data = pagina->data + t->offset + 1 + offsetVal + t->ncols;
+                            memcpy(end_data, &v, tamanho);   // tamanho = 4
+                        }
+                        else { ... }
+
+ENDEREÇO GRAVADO: t->offset (início da tupla) + 1 (byte "deletada") + t->ncols (bytes de NULL)
++ offsetVal (soma dos tamanhos das colunas anteriores). É a mesma fórmula dos ramos I e D.
+
+(b) Limpeza do byte de NULL (linhas 1393–1395) — CORREÇÃO DE BUG PRÉ-EXISTENTE (P10)
+
+ANTES:
+                        char *newValue = (char *)valNode->inf;
+                        // Atualiza o valor na tupla
+DEPOIS:
+                        char *newValue = (char *)valNode->inf;
+                        // a coluna recebeu um valor: desmarca o byte de NULL dela no cabeçalho da tupla
+                        pagina->data[t->offset + 1 + i] = 0;
+                        // Atualiza o valor na tupla
+
+Detalhes na seção 8.2.
+
+(15) handleTableOperation() — WHERE — linhas 1475–1479
+     createTable() — tamanho da coluna — linhas 1827–1828
+
+(15a) handleTableOperation(): esta é a função comum a SELECT, DELETE e UPDATE, que percorre as
+páginas e avalia o WHERE em cada tupla.
+
+ANTES:
+        if (!validaColsWhere(query->tok, esquema, objeto.qtdCampos))
+        {
+            return NULL;
+        }
+        int k;
+DEPOIS:
+        if (!validaColsWhere(query->tok, esquema, objeto.qtdCampos))
+        {
+            return NULL;
+        }
+
+        // Valida e converte para 'AAAA-MM-DD' os literais comparados com colunas DATE no WHERE
+        if (!normalizaDatasWhere(query->tok, esquema, objeto.qtdCampos))
+        {
+            return NULL;    // data inválida no WHERE: o comando não é executado
+        }
+        int k;
+
+POR QUE AQUI: é o ponto em que já se tem o esquema da tabela (para saber quais colunas são
+date) e o comando ainda não leu nenhuma tupla. A normalização é feita UMA vez por comando, e
+não uma vez por tupla. Uma data inválida é avisada uma única vez e o comando para. A função
+normalizaDatasWhere() está em Expressao.c (seção 7.9).
+
+(15b) createTable() (P4):
+
+ANTES:
+            else if (t->type[i] == 'C')
+                size = sizeof(char);
+DEPOIS:
+            else if (t->type[i] == 'C')
+                size = sizeof(char);
+            else if (t->type[i] == 'T')
+                size = sizeof(int); // DATE gravada como inteiro AAAAMMDD
+
+POR QUÊ: "size" vira o campo "tam" no fs_schema.dat. Todo o resto do sistema (getPage,
+tamTupla, op_update) usa esse "tam" para saber quantos bytes a coluna ocupa. Também entra na
+soma que verifica se a tupla cabe no bloco (BLOCK_SIZE).
+
+------------------------------------------------------------------------------------------------
+7.8  Fonte/Expressao.h        linhas 30–37
+------------------------------------------------------------------------------------------------
+
+ANTES: (não existia)
+
+DEPOIS:
+    /*
+      Percorre os tokens do WHERE e, para cada literal string comparado diretamente com uma
+      coluna DATE (coluna <op> 'literal' ou 'literal' <op> coluna), valida a data e a
+      reescreve no formato canônico 'AAAA-MM-DD' (aceita também 'DD/MM/AAAA').
+      Retorna 1 se tudo for válido, 0 se algum literal não for uma data válida.
+    */
+    int normalizaDatasWhere(Lista *tok, tp_table *esquema, int qtdColunas);
+
+POR QUÊ: protótipo da função nova do WHERE, chamada a partir do sqlcommands.c (que já incluía
+Expressao.h).
+
+------------------------------------------------------------------------------------------------
+7.9  Fonte/Expressao.c   (avaliador do WHERE)     linhas 13, 47, 176, 205–213, 220–263
+------------------------------------------------------------------------------------------------
+
+PROBLEMA (P7): o avaliador só conhece duas "famílias" de valor, STRING e NÚMERO. Uma coluna
+'T' cairia em NÚMERO, mas o literal '2024-01-01' é STRING, e validaExp() recusaria a
+comparação com "Operação entre tipos diferentes inválida". Além disso, a data pode ter sido
+digitada em formato BR, que não tem ordem alfabética igual à cronológica.
+
+SOLUÇÃO EM DUAS PARTES:
+  Parte 1 — a COLUNA date entra no WHERE como o texto 'AAAA-MM-DD' (família STRING).
+  Parte 2 — o LITERAL comparado com coluna date é validado e reescrito como 'AAAA-MM-DD'.
+  Com os dois lados no mesmo formato ISO, o strcmp() que já existe em relacoes() dá o resultado
+  cronológico correto para =, !=, <, >, <= e >=. A função relacoes() NÃO precisou mudar.
+
+(a) Include — linha 13
+
+    #include "sqlcommands.h"
+    #include "tipoData.h"          // NOVO
+
+(b) buscaTipoObjecto() — linha 47  (usada por validaExp para checar tipos)
+
+ANTES:
+        tipo = (c == 'S' || c == 'C') ? STRING : VALUE_NUMBER;
+DEPOIS:
+        // DATE é comparada como texto 'AAAA-MM-DD' (ordem alfabética == ordem cronológica)
+        tipo = (c == 'S' || c == 'C' || c == 'T') ? STRING : VALUE_NUMBER;
+
+EFEITO: "nasc > '2000-01-01'" passa a ser STRING vs STRING, o que é aceito.
+        "nasc > 5" continua sendo STRING vs NÚMERO, o que é recusado (comportamento correto).
+
+(c) substitui() — linha 176  (troca a coluna pelo valor da tupla)
+
+ANTES:
+          else if(c->tipoCampo == 'S' || c->tipoCampo == 'C') iw->id = STRING;
+DEPOIS:
+          else if(c->tipoCampo == 'S' || c->tipoCampo == 'C' || c->tipoCampo == 'T') iw->id = STRING;
+
+EFEITO: depois da substituição, o token da coluna date é marcado como STRING, e relacoes()
+usa strcmp. Precisa ser coerente com (b).
+
+(d) converter() — linhas 205–213  (produz o valor da coluna)
+
+ANTES: tudo que não era 'S'/'C' virava double:
+        double *num = uffslloc(sizeof(double));
+        if(tipo == 'I') *num = (*((int *)valor))*1.0;
+        else *num = *(double *)valor;           // <- para 'T' leria 8 bytes como double: LIXO
+DEPOIS (bloco inserido antes do double):
+        if(tipo == 'T'){
+            // DATE: inteiro AAAAMMDD -> texto 'AAAA-MM-DD' (com aspas, igual aos literais do WHERE)
+            char textoData[TAMANHO_TEXTO_DATA];
+            dataParaTexto(*((int *)valor), textoData, ESTILO_DATA_ISO);   // SEMPRE ISO aqui
+            char *str = uffslloc(sizeof(char)*TAMANHO_TEXTO_DATA+3);      // +2 aspas +1 '\0'
+            sprintf(str, "'%s'", textoData);
+            return (void *)str;
+        }
+
+POR QUE COM ASPAS: o converter original faz o mesmo com strings ("'" + valor + "'"), e os
+literais do WHERE chegam do lexer com aspas. Para o strcmp comparar coisas equivalentes, os
+dois lados precisam ter aspas.
+POR QUE SEMPRE ISO (e não o estilo de exibição): a comparação só é correta em ISO (seção 4.2).
+O estilo BR afeta só a exibição, nunca a lógica.
+
+(e) normalizaDatasWhere() e funções auxiliares — linhas 220–263 (NOVAS)
+
+    // Retorna o tipo da coluna 'nome' no esquema, ou 0 se não existir.
+    static char tipoColunaEsquema(char *nome, tp_table *esquema, int qtdColunas){
+        for(int j = 0; j < qtdColunas; j++)
+            if(!strcmp(nome, esquema[j].nome)) return esquema[j].tipo;
+        return 0;
+    }
+
+    // Verifica se o nodo n é uma coluna DATE do esquema.
+    static int ehColunaData(Nodo *n, tp_table *esquema, int qtdColunas){
+        if(!n) return 0;                              // protege bordas da lista (início/fim)
+        inf_where *iw = (inf_where *)(n->inf);
+        return iw->id == OBJETO && tipoColunaEsquema((char *)iw->token, esquema, qtdColunas) == 'T';
+    }
+
+    // Verifica se o nodo n é um operador relacional (=, !=, <, >, <=, >=).
+    static int ehRelacional(Nodo *n){
+        return n && ((inf_where *)(n->inf))->id == RELACIONAL;
+    }
+
+    int normalizaDatasWhere(Lista *tok, tp_table *esquema, int qtdColunas){
+        if(!tok) return 1;                            // comando sem WHERE: nada a fazer
+        for(Nodo *n = tok->prim; n; n = n->prox){
+            inf_where *iw = (inf_where *)(n->inf);
+            if(iw->id != STRING) continue;            // só interessa literal entre aspas
+
+            // coluna_date <op> 'literal'   ou   'literal' <op> coluna_date
+            // A lista de tokens é duplamente encadeada (ant/prox), em ordem de digitação:
+            //   nasc  >  '2000-01-01'   ->   [OBJETO] [RELACIONAL] [STRING]
+            int comparaComData =
+                (ehRelacional(n->ant) && ehColunaData(n->ant->ant, esquema, qtdColunas)) ||
+                (ehRelacional(n->prox) && ehColunaData(n->prox->prox, esquema, qtdColunas));
+            if(!comparaComData) continue;             // string comum (ex.: nome = 'ana'): não mexe
+
+            char normalizada[TAMANHO_TEXTO_DATA];
+            if(!normalizaTextoData((char *)iw->token, normalizada)){
+                printf("ERROR: invalid date %s in WHERE clause (expected: 'AAAA-MM-DD' or 'DD/MM/AAAA').\n", (char *)iw->token);
+                return 0;
+            }
+            // Reescreve o token: '15/03/1995' -> '1995-03-15' (com aspas, como o lexer entrega)
+            char *novo = uffslloc(sizeof(char)*TAMANHO_TEXTO_DATA+3);
+            sprintf(novo, "'%s'", normalizada);
+            iw->token = (void *)novo;
+        }
+        return 1;
+    }
+
+POR QUE OLHAR OS VIZINHOS: um literal entre aspas no WHERE pode ser comparado com uma coluna
+varchar (nome = 'ana') ou com uma coluna date. Só no segundo caso ele deve ser tratado como
+data. Basta olhar o padrão "coluna operador literal" (ou o inverso), que é exatamente como a
+gramática gera uma comparação simples.
+POR QUE ANTES DE AVALIAR: a lista original de tokens (QUERY.tok) é reaproveitada a cada tupla.
+resArit() faz cópias dela para calcular. Reescrever o literal uma vez na lista original faz
+todas as tuplas usarem o valor já normalizado.
+
+------------------------------------------------------------------------------------------------
+7.10  Fonte/dictionary.c        linhas 837, 883–888, 1055–1056
+------------------------------------------------------------------------------------------------
+
+(a) insereValor() — CORREÇÃO DE BUG PRÉ-EXISTENTE (P9) — linhas 837 e 883–888
+    Ver detalhes completos na seção 8.1.
+
+ANTES:
+        int nTam;                       // <- NÃO inicializada
+        if (tipo == 'S') { nTam = tam; }
+        else { if (tipo == 'I') { ...; nTam = sizeof(ajuda); } }   // D, C, T: nTam = LIXO
+        ...
+        n = strlen(valorCampo);
+        if (tipo == 'C')
+        {
+            nTam = n;
+        }
+        e->valorCampo = (char *)uffslloc(sizeof(char) * (nTam + 1));   // aloca com LIXO
+DEPOIS:
+        int nTam = 0; // inicializado: antes ficava com lixo para tipos sem tratamento abaixo (D e T)
+        if (tipo == 'S') { nTam = tam; }
+        else { if (tipo == 'I') { ...; nTam = sizeof(ajuda); } }
+        ...
+        n = strlen(valorCampo);
+        // Para tipos que não são string (C, D, T...), o valor chega como texto e
+        // precisa de espaço para o texto inteiro (ex.: date '2024-01-01' = 10 caracteres).
+        if (tipo != 'S' && nTam < n)
+        {
+            nTam = n;
+        }
+        e->valorCampo = (char *)uffslloc(sizeof(char) * (nTam + 1));
+
+(b) printTable() — comando \t <tabela> — linhas 1055–1056
+
+ANTES:
+                else if (tab3[l].tipo == 'D')
+                    printf(" %-10s   |", " double");
+DEPOIS:
+                else if (tab3[l].tipo == 'D')
+                    printf(" %-10s   |", " double");
+                else if (tab3[l].tipo == 'T')
+                    printf(" %-10s   |", " date");
+
+POR QUÊ: sem isso, \t mostraria a coluna date com a célula "Type" vazia e a tabela desalinhada.
+
+------------------------------------------------------------------------------------------------
+7.11  Fonte/misc.c        linhas 12, 103–115, 186, 207–209
+------------------------------------------------------------------------------------------------
+
+(a) Include — linha 12:   #include "tipoData.h"
+
+(b) drawline() — linhas 103–115
+    Esta função imprime as tuplas de um bloco logo após cada INSERT, mas SÓ no modo
+    "make debug" (print_tabela_bloco retorna cedo quando DEBUG não está definido).
+
+ANTES: não havia "case 'T'" e o switch caía no "default: return ERRO_IMPRESSAO;". A impressão
+       de depuração parava na coluna date.
+DEPOIS:
+            case 'T':
+            { // DATE: 4 bytes com o inteiro AAAAMMDD
+                char textoData[TAMANHO_TEXTO_DATA];
+                while (pos_aux < *(pos_ini) + s[count].tam)
+                {
+                    ci.cnum[bit_pos++] = pagina->data[pos_aux++];   // monta o int byte a byte
+                }                                                  // (mesma técnica do case 'I',
+                                                                   //  usando a union c_int)
+                dataParaTextoExibicao(ci.num, textoData);
+                printf("%s", textoData);
+                cria_campo((TAMANHO_NOME_CAMPO - (bit_pos)), 0, (char *)' ', 20);  // preenchimento
+                break;
+            }
+    As chaves { } do case são necessárias porque ele declara uma variável local (textoData).
+
+(c) help() — linhas 186 e 207–209: documentação para o usuário.
+
+ANTES:
+        printf("\t...][,\t\t\t\t\t     {int, integer, double, varchar(SIZE), char}.\n");
+DEPOIS:
+        printf("\t...][,\t\t\t\t\t     {int, integer, double, varchar(SIZE), char, date}.\n");
+    e, ao final do help:
+        printf("\nTipo DATE: valores entre aspas, 'AAAA-MM-DD' ou 'DD/MM/AAAA' (INSERT, UPDATE e WHERE).\n");
+        printf("\t\t\t\t  Ex.: SELECT * FROM t WHERE nascimento >= '2000-01-01';\n");
+        printf("\nSET DATESTYLE ISO|BR;\t\t\t\t- Formato de exibição das datas: ISO = AAAA-MM-DD (padrão), BR = DD/MM/AAAA\n");
+
+
+================================================================================================
+8. BUGS PRÉ-EXISTENTES ENCONTRADOS E CORRIGIDOS
+================================================================================================
+
+8.1  insereValor() (dictionary.c): variável "nTam" sem inicialização
+
+  SINTOMA (observado no primeiro teste do tipo date):
+      uffsdb=# insert into pessoa values (1, 'ana', '2000-05-20');
+      ERROR: Memory 22315 bigger than context size 16384
+      INSERT 0 1
+      uffsdb=# select * from pessoa;
+       0          |                      | 0000-00-00         <- tupla inteira zerada
+
+  DIAGNÓSTICO:
+    - A mensagem "Memory X bigger than context size" vem de uffsllocType() (memoryContext.c)
+      quando alguém pede um bloco maior que 16 KB.
+    - O único uffslloc com tamanho variável no caminho do INSERT de uma date é o
+      "uffslloc(nTam + 1)" de insereValor().
+    - "nTam" só recebia valor para 'S', 'I' e 'C'. Para 'D' e 'T' ela tinha o lixo que estivesse
+      na pilha (22315, 32768...).
+    - Com o pedido grande demais, uffslloc devolve NULL e insereValor retorna ERRO_DE_ALOCACAO
+      (NULL). A lista de colunas é perdida e o INSERT grava uma tupla zerada.
+    - O tipo DOUBLE tem o mesmo defeito, mas "funcionava por sorte", porque o lixo costumava ser
+      um número pequeno. É um bug latente que pode aparecer a qualquer momento (outro
+      compilador, outra otimização ou outra ordem de chamadas).
+
+  CORREÇÃO: inicializar nTam = 0 e, para qualquer tipo que não seja string, garantir espaço
+  para o texto inteiro (nTam = strlen(valor) quando maior). O valor nesta etapa ainda é TEXTO
+  ("2024-01-01", "10.5"): ele só vira binário em finalizaInsert(). A correção vale para C, D e T.
+
+8.2  op_update() (sqlcommands.c): byte de NULL não era limpo
+
+  SINTOMA: uma coluna NULL que recebe valor por UPDATE continuaria aparecendo como NULL no
+  SELECT, porque o valor é gravado mas o cabeçalho da tupla continua dizendo "esta coluna é
+  nula".
+
+  DIAGNÓSTICO: o cabeçalho da tupla tem 1 byte de NULL por coluna, na posição
+  offset + 1 + índice_da_coluna. op_update() gravava o valor e nunca alterava esse byte. Antes
+  do tipo date isso quase não aparecia, porque o INSERT nunca gerava NULL de verdade (colunas
+  omitidas recebiam "0" ou ""). Com o date, a coluna omitida vira NULL (seção 7.7, item 4) e o
+  defeito passou a afetar diretamente a funcionalidade nova.
+
+  CORREÇÃO: ao atualizar a coluna i, zerar pagina->data[t->offset + 1 + i]. A correção é
+  genérica e vale para todos os tipos.
+
+
+================================================================================================
+9. BUGS PRÉ-EXISTENTES ENCONTRADOS E NÃO CORRIGIDOS (FORA DO ESCOPO)
+================================================================================================
+
+Encontrados no teste de regressão usando as consultas do arquivo Fonte/teste.posfixa. Os dois
+foram confirmados como IDÊNTICOS no código original (commit 94c5091, sem nenhuma alteração
+deste trabalho), compilado e executado com o mesmo script:
+
+  9.1  select * from t1 where a*3/(2*a) = (b*3)+1;
+       -> "Expected object name. ERROR: syntax error."
+
+  9.2  select * from t1 where ((a + b) > (a * 2)) OR a > 2;
+       -> Falha de segmentação (o programa fecha).
+
+São problemas do avaliador de expressões aritméticas/parênteses, sem relação com o tipo date.
+Comparações de data com parênteses simples funcionam, por exemplo:
+  where (nascimento > '2000-01-01') and salario > 5.
+
+Outro comportamento antigo, observado e mantido: quando a comparação mistura tipos (por
+exemplo nascimento > 5), a mensagem "Operação entre tipos diferentes inválida." é impressa
+uma vez POR TUPLA, porque a validação acontece dentro do laço das tuplas.
+
+
+================================================================================================
+10. TESTES REALIZADOS (saída real do programa)
+================================================================================================
+
+Compilação: "make" e "make debug" sem erros e sem warnings.
+Os testes foram feitos numa cópia separada da pasta Fonte, para não sujar o repositório com
+data/ e com o binário.
+
+--- CREATE TABLE e \t ---------------------------------------------------------------------------
+uffsdb=# create table pessoa (id int primary key, nome varchar(20), salario double, nascimento date);
+CREATE TABLE
+uffsdb=# \t pessoa
+  id                |  integer     | not null
+  nome              |  varchar(20) | null
+  nascimento        |  date        | null
+
+--- INSERT (ISO, BR, com lista de colunas, colunas fora de ordem, coluna omitida) ---------------
+uffsdb=# insert into pessoa values (1, 'ana', 10.5, '2000-05-20');
+INSERT 0 1
+uffsdb=# insert into pessoa values (2, 'bruno', 20, '15/03/1995');
+INSERT 0 1
+uffsdb=# insert into pessoa (id, nome, nascimento) values (3, 'carla', '2010-12-31');
+INSERT 0 1
+uffsdb=# insert into pessoa (nascimento, nome, id) values ('1970-01-01', 'edu', 10);
+INSERT 0 1
+uffsdb=# insert into pessoa (id, nome) values (4, 'davi');
+INSERT 0 1
+uffsdb=# insert into pessoa values (9, 'bissexto', 1.0, '2024-02-29');
+INSERT 0 1
+
+--- INSERT inválidos ----------------------------------------------------------------------------
+uffsdb=# insert into pessoa values (5, 'erro1', 1.0, '2023-02-29');
+ERROR: invalid date "2023-02-29" for column "nascimento" (expected: 'AAAA-MM-DD' or 'DD/MM/AAAA').
+(os três abaixo foram executados numa primeira bateria, com a tabela
+ pessoa (id int primary key, nome varchar(20), nascimento date), ou seja, sem a coluna salario)
+uffsdb=# insert into pessoa values (6, 'erro2', '2023-13-01');
+ERROR: invalid date "2023-13-01" for column "nascimento" ...
+uffsdb=# insert into pessoa values (7, 'erro3', 'abc');
+ERROR: invalid date "abc" for column "nascimento" ...
+uffsdb=# insert into pessoa values (8, 'erro4', 20230101);
+ERROR: data type invalid to column 'nascimento' of relation 'pessoa' (expected: T, received: I).
+
+--- SELECT --------------------------------------------------------------------------------------
+uffsdb=# select * from pessoa;
+ id         | nome                 | salario    | nascimento
+ 1          | ana                  | 10.500000  | 2000-05-20
+ 2          | bruno                | 20.000000  | 1995-03-15     <- digitado em BR, guardado ISO
+ 3          | carla                | 0.000000   | 2010-12-31
+ 10         | edu                  | 0.000000   | 1970-01-01
+ 4          | davi                 | 0.000000   | NULL           <- coluna omitida
+ 9          | bissexto             | 1.000000   | 2024-02-29
+
+--- WHERE ---------------------------------------------------------------------------------------
+where nascimento > '1999-12-31'                           -> ana, carla, bissexto
+where nascimento = '15/03/1995'                           -> bruno        (literal BR)
+where '2005-01-01' < nascimento                           -> carla, bissexto (literal à esquerda)
+where nascimento >= '1995-03-15' and nascimento <= '2001-01-01' -> ana, bruno (intervalo)
+where nascimento != '2000-05-20'                          -> bruno, carla, edu, bissexto (NULL fica fora)
+where nascimento < '1990-01-01' or id = 3                 -> carla, edu
+where (nascimento > '2000-01-01') and salario > 5         -> ana
+where nascimento = '2023-02-30'
+   -> ERROR: invalid date '2023-02-30' in WHERE clause (expected: 'AAAA-MM-DD' or 'DD/MM/AAAA').
+where nascimento > 5
+   -> Operação entre tipos diferentes inválida.
+
+--- SET DATESTYLE -------------------------------------------------------------------------------
+uffsdb=# set datestyle br;
+SET
+uffsdb=# select * from pessoa where nascimento <= '31/12/2000';
+ 1          | ana                  | 10.500000  | 20/05/2000
+ 2          | bruno                | 20.000000  | 15/03/1995
+ 10         | edu                  | 0.000000   | 01/01/1970
+uffsdb=# set datestyle xyz;
+ERROR: invalid value for DATESTYLE: "xyz". Use ISO (AAAA-MM-DD) or BR (DD/MM/AAAA).
+
+--- UPDATE e DELETE -----------------------------------------------------------------------------
+uffsdb=# update pessoa set nascimento = '01/01/1980' where id = 4;     (davi era NULL)
+UPDATED 1 row
+uffsdb=# select nome, nascimento from pessoa where nascimento = '1980-01-01';
+ davi                 | 1980-01-01
+uffsdb=# update pessoa set nascimento = '1980-02-31' where id = 4;
+ERROR: invalid date "1980-02-31" for column "nascimento" ...
+UPDATE aborted due to type validation error.
+uffsdb=# delete from pessoa where nascimento > '2009-01-01';
+DELETED 2 rows                                       (carla e bissexto)
+
+--- DATE como PRIMARY KEY e FOREIGN KEY ---------------------------------------------------------
+uffsdb=# create table evento (dia date primary key, descr varchar(10));
+uffsdb=# insert into evento values ('2024-01-01', 'ano novo');
+INSERT 0 1
+uffsdb=# insert into evento values ('01/01/2024', 'dup');        <- mesma data, outro formato
+ERROR: duplicated key value violates unique constraint "evento_pkey"
+DETAIL:  Key (dia)=(2024-01-01) already exists.
+uffsdb=# insert into evento values ('2024-12-25', 'natal');
+uffsdb=# create table agenda (id int primary key, dia date references evento(dia));
+uffsdb=# insert into agenda values (1, '25/12/2024');
+INSERT 0 1
+uffsdb=# insert into agenda values (2, '2024-07-07');
+ERROR: invalid reference to "evento.dia". The value "2024-07-07" does not exist.
+
+--- Persistência (programa fechado com \q e aberto de novo) -------------------------------------
+uffsdb=# select * from evento where dia = '2024-12-25';
+ 2024-12-25 | natal
+
+--- Modo debug (make debug): impressão do bloco após o INSERT -----------------------------------
+-------- Impressao da tabela 1 de nome x
+d
+2020-02-02
+
+--- Regressão dos tipos antigos -----------------------------------------------------------------
+INSERT/SELECT/UPDATE com int, varchar, double e char e WHERE com strings e números:
+resultados iguais aos do código original.
+
+
+================================================================================================
+11. LIMITAÇÕES CONHECIDAS
+================================================================================================
+
+  * Faixa de anos: 0001 a 9999 (formato de 4 dígitos para o ano).
+  * Não há aritmética de datas (nasc + 1, diferença entre datas). Comparar date com número
+    é recusado.
+  * A normalização de literais no WHERE reconhece a forma "coluna op 'literal'" (ou o inverso).
+    Um literal comparado com uma expressão entre parênteses, como (nasc) > '...', não é
+    normalizado. Nesse caso use o formato ISO, que funciona mesmo sem normalização.
+  * O estilo de exibição (SET DATESTYLE) vale para a sessão e volta a ISO quando o programa
+    reinicia.
+  * "date" virou palavra reservada (não pode ser nome de coluna ou tabela).
+
+
+================================================================================================
+12. TABELA-RESUMO DOS ARQUIVOS
+================================================================================================
+
+ Arquivo                            | Situação  | O quê
+------------------------------------+-----------+-------------------------------------------------
+ Fonte/tipoData.h                   | CRIADO    | Interface do módulo de data (constantes, protótipos)
+ Fonte/tipoData.c                   | CRIADO    | Validação, conversão texto<->AAAAMMDD, formatação ISO/BR, estilo
+ Fonte/interface/lex.l              | ALTERADO  | Palavras-chave DATE e DATESTYLE
+ Fonte/interface/yacc.y             | ALTERADO  | %token DATE DATESTYLE; type: DATE ('T'); regra set_datestyle
+ Fonte/interface/parser.h           | ALTERADO  | Protótipo setDateStyle()
+ Fonte/interface/parser.c           | ALTERADO  | Função setDateStyle()
+ Fonte/interface/commandHandler.c   | ALTERADO  | Autocomplete: double, date, set datestyle
+ Fonte/macros.h                     | ALTERADO  | ERRO_NO_TIPO_DATA (-23)
+ Fonte/sqlcommands.c                | ALTERADO  | CREATE (tam 4), INSERT (validação/normalização/gravação),
+                                    |           | PK/FK, SELECT (cópia/exibição), UPDATE (validação/gravação
+                                    |           | + bug do byte NULL), WHERE (chamada da normalização)
+ Fonte/Expressao.h                  | ALTERADO  | Protótipo normalizaDatasWhere()
+ Fonte/Expressao.c                  | ALTERADO  | Coluna date = texto ISO no WHERE; normalização dos literais
+ Fonte/dictionary.c                 | ALTERADO  | \t mostra "date"; bug de nTam em insereValor()
+ Fonte/misc.c                       | ALTERADO  | drawline (debug) e help()
+
+ Total: 2 arquivos criados + 11 alterados (cerca de 217 linhas adicionadas e 10 modificadas
+ nos arquivos existentes, mais os dois arquivos novos).
+
+================================================================================================

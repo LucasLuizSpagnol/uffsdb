@@ -27,3 +27,11 @@ Lista *relacoes(Lista *l);
 char logPosfixa(Lista *l);
 char opLog(Lista *l);
 char precedLog(char *);
+
+/*
+  Percorre os tokens do WHERE e, para cada literal string comparado diretamente com uma
+  coluna DATE (coluna <op> 'literal' ou 'literal' <op> coluna), valida a data e a
+  reescreve no formato canônico 'AAAA-MM-DD' (aceita também 'DD/MM/AAAA').
+  Retorna 1 se tudo for válido, 0 se algum literal não for uma data válida.
+*/
+int normalizaDatasWhere(Lista *tok, tp_table *esquema, int qtdColunas);

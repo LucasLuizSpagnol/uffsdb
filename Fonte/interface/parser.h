@@ -111,6 +111,10 @@ void setColumnTypeCreate(char type);
  */
 void setColumnSizeCreate(char *size);
 
+/* Define o estilo de exibição das datas (comando SET DATESTYLE ISO|BR).
+ */
+void setDateStyle(char *estilo);
+
 /* Define a coluna identificada no comando CREATE TABLE
  * como PRIMARY KEY
  */

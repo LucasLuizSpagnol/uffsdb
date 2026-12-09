@@ -10,6 +10,7 @@
 #include "types.h"
 #include "Utility.h"
 #include "sqlcommands.h"
+#include "tipoData.h"
 
 int operador(int id){
   return (id == SINAL) || (id == ARITIMETICO);
@@ -42,7 +43,8 @@ char buscaTipoObjecto(inf_where *iw,tupla *tuple){
   char tipo = iw->id;
   if(iw->id == OBJETO){
     char c = buscaColuna(tuple,(char *)iw->token)->tipoCampo;
-    tipo = (c == 'S' || c == 'C') ? STRING : VALUE_NUMBER;
+    // DATE é comparada como texto 'AAAA-MM-DD' (ordem alfabética == ordem cronológica)
+    tipo = (c == 'S' || c == 'C' || c == 'T') ? STRING : VALUE_NUMBER;
   }
   return tipo;
 }
@@ -171,7 +173,7 @@ void substitui(Lista *l,tupla *tuple){
       column *c = buscaColuna(tuple,(char *)(iw->token));
       iw->token = converter(c->tipoCampo,c->valorCampo);
       if(iw->token == COLUNA_NULL) iw->id = NULLA;
-      else if(c->tipoCampo == 'S' || c->tipoCampo == 'C') iw->id = STRING;
+      else if(c->tipoCampo == 'S' || c->tipoCampo == 'C' || c->tipoCampo == 'T') iw->id = STRING;
       else if(c->tipoCampo == 'I' || c->tipoCampo == 'D') iw->id = VALUE_NUMBER;
     }
     else if(iw->id == VALUE_NUMBER){//todo inteiro vai pra double.
@@ -200,11 +202,62 @@ void *converter(char tipo,char* valor){
         return (void *)str;
     }
 
+    if(tipo == 'T'){
+        // DATE: inteiro AAAAMMDD -> texto 'AAAA-MM-DD' (com aspas, igual aos literais do WHERE)
+        char textoData[TAMANHO_TEXTO_DATA];
+        dataParaTexto(*((int *)valor), textoData, ESTILO_DATA_ISO);
+        char *str = uffslloc(sizeof(char)*TAMANHO_TEXTO_DATA+3);
+        sprintf(str, "'%s'", textoData);
+        return (void *)str;
+    }
+
     double *num = uffslloc(sizeof(double));
     if(tipo == 'I') *num = (*((int *)valor))*1.0;
     else *num = *(double *)valor;
     
     return num;
+}
+
+// Retorna o tipo da coluna 'nome' no esquema, ou 0 se não existir.
+static char tipoColunaEsquema(char *nome, tp_table *esquema, int qtdColunas){
+    for(int j = 0; j < qtdColunas; j++)
+        if(!strcmp(nome, esquema[j].nome)) return esquema[j].tipo;
+    return 0;
+}
+
+// Verifica se o nodo n é uma coluna DATE do esquema.
+static int ehColunaData(Nodo *n, tp_table *esquema, int qtdColunas){
+    if(!n) return 0;
+    inf_where *iw = (inf_where *)(n->inf);
+    return iw->id == OBJETO && tipoColunaEsquema((char *)iw->token, esquema, qtdColunas) == 'T';
+}
+
+static int ehRelacional(Nodo *n){
+    return n && ((inf_where *)(n->inf))->id == RELACIONAL;
+}
+
+int normalizaDatasWhere(Lista *tok, tp_table *esquema, int qtdColunas){
+    if(!tok) return 1;
+    for(Nodo *n = tok->prim; n; n = n->prox){
+        inf_where *iw = (inf_where *)(n->inf);
+        if(iw->id != STRING) continue;
+
+        // coluna_date <op> 'literal'   ou   'literal' <op> coluna_date
+        int comparaComData =
+            (ehRelacional(n->ant) && ehColunaData(n->ant->ant, esquema, qtdColunas)) ||
+            (ehRelacional(n->prox) && ehColunaData(n->prox->prox, esquema, qtdColunas));
+        if(!comparaComData) continue;
+
+        char normalizada[TAMANHO_TEXTO_DATA];
+        if(!normalizaTextoData((char *)iw->token, normalizada)){
+            printf("ERROR: invalid date %s in WHERE clause (expected: 'AAAA-MM-DD' or 'DD/MM/AAAA').\n", (char *)iw->token);
+            return 0;
+        }
+        char *novo = uffslloc(sizeof(char)*TAMANHO_TEXTO_DATA+3);
+        sprintf(novo, "'%s'", normalizada);
+        iw->token = (void *)novo;
+    }
+    return 1;
 }
 
 //daqui pra baixo relações

@@ -14,6 +14,7 @@
 #include "../database.h"
 #include "../sqlcommands.h"
 #include "../bufferManager.h"
+#include "../tipoData.h"
 #include "parser.h"
 
 volatile sig_atomic_t interrompido = 0;
@@ -198,6 +199,13 @@ void setColumnSizeCreate(char *size){
   GLOBAL_DATA.values[GLOBAL_PARSER.col_count-1] = uffsRealloc(GLOBAL_DATA.values[GLOBAL_PARSER.col_count-1], sizeof(char)*(strlen(size)+1));
   strcpy(GLOBAL_DATA.values[GLOBAL_PARSER.col_count-1], size);
   GLOBAL_DATA.values[GLOBAL_PARSER.col_count-1][strlen(size)] = '\0';
+}
+
+void setDateStyle(char *estilo) {
+    if (defineEstiloData(estilo))
+        printf("SET\n");
+    else
+        printf("ERROR: invalid value for DATESTYLE: \"%s\". Use ISO (AAAA-MM-DD) or BR (DD/MM/AAAA).\n", estilo);
 }
 
 void setColumnPKCreate() {
